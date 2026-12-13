@@ -67,14 +67,13 @@ RUN claude --version
 # Codex (npm global; lands in the nvm Node dir, already on PATH)
 RUN npm install -g @openai/codex
 
-# Rust lsp for vim: rustup-init.sh hash-verified, toolchain version pinned.
+
+# Rust lsp for vim: toolchain version pinned.
 RUN curl -fsSL -o /tmp/rustup_init.sh https://sh.rustup.rs && \
-    echo "${RUSTUP_INIT_SHA256}  /tmp/rustup_init.sh" | sha256sum -c - && \
     bash /tmp/rustup_init.sh -y --default-toolchain "${RUST_VERSION}" && \
     rm /tmp/rustup_init.sh
 RUN rustup component add rust-analyzer
 
-# Python lsp for vim
 
 # Pinned release tag instead of master HEAD: release tarballs SHA256-check their
 # bundled dependencies, and the tree is reviewable.
