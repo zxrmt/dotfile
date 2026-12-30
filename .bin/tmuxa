@@ -535,7 +535,7 @@ def server_alive(socket: str = SOCKET) -> bool:
 
 
 def session_exists(name: str, socket: str = SOCKET) -> bool:
-    return tmux("has-session", "-t", name, socket=socket).returncode == 0
+    return tmux("has-session", "-t", f"={name}", socket=socket).returncode == 0
 
 
 def new_agent_session(name: str, cwd: str, claude_cmd: str,
@@ -636,7 +636,7 @@ def load_and_paste(name: str, data: str, socket: str = SOCKET) -> None:
 
 
 def kill_session(name: str, socket: str = SOCKET) -> None:
-    tmux("kill-session", "-t", name, socket=socket)
+    tmux("kill-session", "-t", f"={name}", socket=socket)      # "=": this name only, not a prefix
 
 
 def list_session_names(socket: str = SOCKET) -> list[str]:
@@ -1249,8 +1249,8 @@ def stream_and_detect(name: str, marker: str | None, opts, vlog):
         resp, has_box = split_frame(frame, name)   # one split pass, shared below
         if not opts.quiet:
             for line in differ.commit_new(resp):
-                sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+                live_stream(opts).write(line + "\n")
+            live_stream(opts).flush()
 
         # Crash first — the transcript cannot report that the process died (pane is kept
         # alive by remain-on-exit precisely so we can read the exit code here).
@@ -1370,8 +1370,8 @@ def stream_and_detect(name: str, marker: str | None, opts, vlog):
         # window during streaming are still emitted (indices share the same origin —
         # the first ● after the prompt echo — so emitted stays aligned).
         for line in differ.flush(resp):
-            sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+            live_stream(opts).write(line + "\n")
+        live_stream(opts).flush()
     if opts.full_transcript:
         body = "\n".join(l for l in resp if not is_status_line(l))
         if marker:
@@ -1389,7 +1389,7 @@ def mini_bin() -> str:
     return shutil.which("mini") or shutil.which("mini-swe-agent") or "mini"
 
 
-def build_mini_cmd(mini_path: str, opts, prompt: str, trajectory: str) -> str:
+def build_mini_cmd(mini_path: str, opts, prompt: str, trajectory: str, resume: bool = False) -> str:
     """tmux command line that runs ONE mini task to completion and exits.
 
     `--yolo` skips per-action confirmation; `--exit-immediately` makes the REPL quit
@@ -1399,9 +1399,37 @@ def build_mini_cmd(mini_path: str, opts, prompt: str, trajectory: str) -> str:
     Code's native JSONL transcript for the claude backend."""
     parts = ["exec", shlex.quote(mini_path), "--yolo", "--quiet", "--exit-immediately",
              "-t", shlex.quote(prompt), "-o", shlex.quote(trajectory)]
+    if resume:                           # continue the conversation saved in `trajectory`; the prompt is its next message
+        parts.append("--resume")
     if opts.model:
         parts += ["-m", shlex.quote(opts.model)]
     return " ".join(parts)
+
+
+# A mini with MSWEA_CONTROL_DIR support keeps status.json in this folder and reads inbox/*.txt before every
+# model call (then renames it to *.read). An older mini ignores the variable: it runs as before, without status.
+def control_dir(name: str) -> pathlib.Path:
+    return SESSIONS_DIR / name / "control"
+
+
+def mini_status(name: str) -> dict:
+    """What a mini agent is doing. state: starting | model | command | waiting | ended | killed | unknown."""
+    meta = read_meta(name)
+    alive = session_exists(name) and not pane_status(name)[0]
+    try:
+        st = json.loads((control_dir(name) / "status.json").read_text())
+    except (OSError, ValueError):
+        st = {"state": "starting" if alive and time.time() - meta.get("started_at", 0) < 60 else "unknown"}
+    if not alive and st["state"] != "ended":
+        st["state"] = "killed"
+    if "since" in st:
+        st["state_seconds"] = round(time.time() - st.pop("since"), 1)
+        if alive:                                    # the file was written when this state began
+            st["elapsed_seconds"] = round(st.get("elapsed_seconds", 0) + st["state_seconds"])
+    st.pop("pid", None)
+    unread = len(list((control_dir(name) / "inbox").glob("*.txt")))
+    return {"session": name, "alive": alive, **st, "unread_messages": unread, "cwd": meta.get("cwd"),
+            "mini_trajectory": meta.get("mini_trajectory")}
 
 
 def _read_mini_trajectory(path: str) -> tuple[str | None, str | None]:
@@ -1420,8 +1448,7 @@ def _read_mini_trajectory(path: str) -> tuple[str | None, str | None]:
             str(info["exit_status"]) if info.get("exit_status") is not None else None)
 
 
-def stream_and_detect_mini(name: str, opts, log: str, trajectory: str, vlog,
-                           label: str = "mini", reader=None):
+def stream_and_detect_mini(name: str, opts, log: str, trajectory: str, vlog):
     """Tail the pane until the mini process exits, then read its final answer.
 
     Unlike the claude backend there is no TUI to screen-scrape: the task was handed to
@@ -1438,32 +1465,28 @@ def stream_and_detect_mini(name: str, opts, log: str, trajectory: str, vlog,
         # was waiting on the model -> the tall gap before '[step 1]'. Blank lines
         # carry no info in the live echo (the final transcript already collapses them).
             for line in [l for l in clean_frame_text(tail.read_new()) if l.strip() and not is_status_line(l)]:
-                sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+                live_stream(opts).write(line + "\n")
+            live_stream(opts).flush()
         dead, code, _ = pane_status(name)
         if dead:
-            vlog(f"completion=exit ({label} process exited code={code})")
+            vlog(f"completion=exit (mini process exited code={code})")
             completion, detail = "done", code
             break
         time.sleep(poll)
     if not opts.quiet:                       # drain whatever the final frame added
         for line in [l for l in clean_frame_text(tail.read_new()) if l.strip() and not is_status_line(l)]:
-            sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+            live_stream(opts).write(line + "\n")
+        live_stream(opts).flush()
     full = capture(name, history=True)
     try:  # persist a cleaned transcript so `tmuxa logs` still works once the session dies
         (SESSIONS_DIR / name / "transcript.txt").write_text("\n".join(clean_capture(full)))
     except OSError:
         pass
-    if reader is not None:                   # opencode: exit code + error event decide crash
-        submission, err = reader(trajectory)
-        if completion == "done" and (err or (detail not in (0, "0", None))):
-            completion, detail = "crash", err or detail
-        exit_status = None
-    else:
-        submission, exit_status = _read_mini_trajectory(trajectory)
-        if completion == "done" and exit_status and exit_status.lower() != "submitted":
-            completion, detail = "crash", exit_status   # exited, but did NOT submit
+    submission, exit_status = _read_mini_trajectory(trajectory)
+    if completion == "done" and exit_status == "TimeExceeded":
+        completion, detail = "timeout", None        # mini noticed the time limit first
+    elif completion == "done" and (detail != 0 or (exit_status or "").lower() != "submitted"):
+        completion, detail = "crash", exit_status or detail   # exited or was killed, but did NOT submit
     if opts.full_transcript and completion != "crash":
         body = [l for l in clean_capture(full) if not is_status_line(l)]
         return completion, detail, collapse_blanks("\n".join(body)).strip()
@@ -1473,7 +1496,7 @@ def stream_and_detect_mini(name: str, opts, log: str, trajectory: str, vlog,
     return completion, detail, submission
 
 
-def cmd_run_mini(opts, name: str, prompt: str, cwd: str, vlog) -> int:
+def cmd_run_mini(opts, name: str, prompt: str, cwd: str, vlog, resume: bool = False) -> int:
     """Drive one mini-swe-agent task inside a tmux session (the `--agent mini` backend)."""
     mbin = mini_bin()
     if not ((os.path.isabs(mbin) and os.path.exists(mbin)) or shutil.which(mbin)):
@@ -1481,7 +1504,7 @@ def cmd_run_mini(opts, name: str, prompt: str, cwd: str, vlog) -> int:
               file=sys.stderr)
         return 6
     traj = str(SESSIONS_DIR / name / "mini_traj.json")
-    mini_cmd = build_mini_cmd(mbin, opts, prompt, traj)
+    mini_cmd = build_mini_cmd(mbin, opts, prompt, traj, resume)
     # mini reads its model/credentials from MSWEA_*/OPENAI_*/ANTHROPIC_* plus HOME; forward
     # them so the pane does not depend on whatever env the shared tmux server happens to hold.
     env = {k: v for k, v in os.environ.items()
@@ -1489,8 +1512,15 @@ def cmd_run_mini(opts, name: str, prompt: str, cwd: str, vlog) -> int:
            or k in ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE")}
     if getattr(opts, "token", None):
         env["ANTHROPIC_API_KEY"] = opts.token
+    env["MSWEA_CONTROL_DIR"] = str(control_dir(name))
+    env["MSWEA_TIME_LIMIT"] = str(max(1, int(opts.timeout)))
     _STATE["name"], _STATE["keep"] = name, opts.keep
     session_dir(name)
+    # A reused name must not show the state, answer or messages of the run before it. A resumed run keeps its unread messages.
+    (control_dir(name) / "status.json").unlink(missing_ok=True)
+    for f in [] if resume else [pathlib.Path(traj), *(control_dir(name) / "inbox").glob("*.txt")]:
+        f.unlink(missing_ok=True)
+    (control_dir(name) / "inbox").mkdir(parents=True, exist_ok=True, mode=0o700)
     write_meta(name, {"name": name, "cwd": cwd, "started_at": time.time(),
                       "prompt": prompt[:200], "completion": opts.completion,
                       "agent": "mini", "mini_trajectory": traj,
@@ -1515,264 +1545,9 @@ def cmd_run_mini(opts, name: str, prompt: str, cwd: str, vlog) -> int:
             _STATE["name"] = None
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# opencode backend (`--agent opencode`)
-# ─────────────────────────────────────────────────────────────────────────────
-
-def opencode_bin() -> str:
-    """Absolute path to the opencode CLI (robust against the tmux server's PATH)."""
-    return (shutil.which("opencode")
-            or next((c for c in (os.path.expanduser("~/.opencode/bin/opencode"),)
-                     if os.path.exists(c)), "opencode"))
-
-
-# Inline pane-side filter: reads opencode's `--format json` event stream on stdin and
-# prints human-readable lines (assistant text + tool calls) so the pane stays attachable.
-_OC_RENDER = (
-    "import sys,json\n"
-    "for l in sys.stdin:\n"
-    "    try: o=json.loads(l)\n"
-    "    except ValueError:\n"
-    "        print(l,end='');continue\n"
-    "    p=o.get('part') or {};t=o.get('type')\n"
-    "    if t=='text': print(p.get('text',''),flush=True)\n"
-    "    elif t=='tool_use':\n"
-    "        st=p.get('state') or {};print('[tool] %s %s'%(p.get('tool',''),json.dumps(st.get('input',''))[:200]),flush=True)\n"
-    "    elif t=='error': print('[error] '+json.dumps(o.get('error',o)),flush=True)\n"
-)
-
-
-def build_opencode_cmd(oc_path: str, opts, prompt: str, events: str) -> str:
-    """Shell line running ONE opencode task to completion; process exit == completion.
-
-    `--auto` approves permissions; `--format json` events are tee'd to `events` (the
-    authoritative source of the final answer) and rendered readably into the pane."""
-    parts = [shlex.quote(oc_path), "run", "--auto", "--format", "json"]
-    if opts.model:
-        parts += ["-m", shlex.quote(opts.model)]
-    parts.append(shlex.quote(prompt))
-    pipeline = (" ".join(parts) + f" 2>&1 | tee {shlex.quote(events)}"
-                f" | python3 -c {shlex.quote(_OC_RENDER)}")
-    return "exec bash -c " + shlex.quote("set -o pipefail; " + pipeline)
-
-
-def _read_opencode_events(path: str) -> tuple[str | None, str | None]:
-    """(answer, error) from an opencode JSON event stream: the text parts of the final
-    assistant message (last messageID that produced text), or an error event's message."""
-    msgs: dict[str, list[str]] = {}
-    order: list[str] = []
-    error = None
-    try:
-        lines = pathlib.Path(path).read_text(errors="replace").splitlines()
-    except OSError:
-        return None, None
-    for l in lines:
-        try:
-            o = json.loads(l)
-        except ValueError:
-            continue
-        if not isinstance(o, dict):
-            continue
-        if o.get("type") == "error":
-            e = o.get("error")
-            error = json.dumps(e) if not isinstance(e, str) else e
-        elif o.get("type") == "text":
-            part = o.get("part") or {}
-            mid = part.get("messageID") or ""
-            if mid not in msgs:
-                msgs[mid] = []
-                order.append(mid)
-            msgs[mid].append(part.get("text") or "")
-    answer = "\n".join(msgs[order[-1]]).strip() if order else None
-    return answer, error
-
-
-def cmd_run_opencode(opts, name: str, prompt: str, cwd: str, vlog) -> int:
-    """Drive one opencode task inside a tmux session (the `--agent opencode` backend)."""
-    obin = opencode_bin()
-    if not ((os.path.isabs(obin) and os.path.exists(obin)) or shutil.which(obin)):
-        print("tmuxa: opencode not found on PATH; install opencode or use --agent claude",
-              file=sys.stderr)
-        return 6
-    session_dir(name)
-    events = str(SESSIONS_DIR / name / "opencode_events.jsonl")
-    cmd = build_opencode_cmd(obin, opts, prompt, events)
-    # Forward provider creds/config + HOME so the pane doesn't depend on the shared tmux
-    # server's env (opencode keeps auth in ~/.local/share/opencode, found via HOME).
-    env = {k: v for k, v in os.environ.items()
-           if k.startswith(("OPENCODE_", "OPENAI_", "ANTHROPIC_", "GOOGLE_", "GEMINI_",
-                            "OPENROUTER_", "AWS_", "AZURE_", "XDG_"))
-           or k in ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE")}
-    if getattr(opts, "token", None):
-        env["ANTHROPIC_API_KEY"] = opts.token
-    _STATE["name"], _STATE["keep"] = name, opts.keep
-    write_meta(name, {"name": name, "cwd": cwd, "started_at": time.time(),
-                      "prompt": prompt[:200], "completion": opts.completion,
-                      "agent": "opencode", "opencode_events": events,
-                      "account": None, "socket": SOCKET, "pid": os.getpid()})
-    log = str(SESSIONS_DIR / name / "raw.log")
-    try:
-        new_agent_session(name, cwd, cmd, env)
-    except TmuxError as e:
-        print(f"tmuxa: failed to spawn session: {e}", file=sys.stderr)
-        return 6
-    try:
-        attach_pipe(name, log)
-        vlog(f"spawned opencode agent '{name}' (cwd={cwd}, events={events})")
-        completion, detail, answer = stream_and_detect_mini(
-            name, opts, log, events, vlog, label="opencode",
-            reader=_read_opencode_events)
-        emit_result(name, completion, detail, answer, opts)
-        return exit_code_for(completion)
-    finally:
-        if opts.keep:
-            print(f"[tmuxa] session kept: tmux -S {SOCKET} attach -t {name}", file=sys.stderr)
-        else:
-            kill_session(name)
-            _STATE["name"] = None
-
-
-# ── opencode INTERACTIVE backend (`--agent opencode`): the opencode TUI is spawned in the
-# tmux pane (`opencode --auto`) and the prompt is PASTED into its input box, exactly like the
-# claude backend. Completion/answer come from opencode's own session store
-# (`opencode session list/export`): the session is "done" once its message log ends with an
-# `idle` entry after the last user message. Screen signals are only used for readiness.
-
-def _oc_json(oc: str, cwd: str, *args: str, timeout: float = 20.0):
-    try:
-        r = subprocess.run([oc, *args], cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-
-
-def _oc_session_ids(oc: str, cwd: str) -> dict:
-    rows = _oc_json(oc, cwd, "session", "list", "--format", "json") or []
-    return {r["id"]: r for r in rows if isinstance(r, dict) and "id" in r}
-
-
-def _oc_state(oc: str, cwd: str, sid: str):
-    """(done, answer, error) from `opencode session export`."""
-    d = _oc_json(oc, cwd, "session", "export", sid)
-    msgs = (d or {}).get("messages") or []
-    last_user = max((i for i, m in enumerate(msgs) if m.get("type") == "user"), default=-1)
-    if last_user < 0:
-        return False, None, None
-    tail = msgs[last_user + 1:]
-    done = bool(tail) and tail[-1].get("type") == "idle"
-    err = None
-    if done and tail[-1].get("outcome") not in (None, "succeeded"):
-        err = f"outcome={tail[-1].get('outcome')}"
-    texts = []
-    for m in tail:
-        if m.get("type") == "assistant":
-            texts.append("".join(c.get("text", "") for c in m.get("content") or []
-                                 if isinstance(c, dict) and c.get("type") == "text").strip())
-    texts = [t for t in texts if t]
-    return done, (texts[-1] if texts else ""), err
-
-
-def _oc_frame_ready(frame: str) -> bool:
-    return "ctrl+p commands" in frame and "esc interrupt" not in frame
-
-
-def cmd_run_opencode_tui(opts, name: str, prompt: str, cwd: str, vlog) -> int:
-    obin = opencode_bin()
-    if not ((os.path.isabs(obin) and os.path.exists(obin)) or shutil.which(obin)):
-        print("tmuxa: opencode not found on PATH; install opencode or use --agent claude",
-              file=sys.stderr)
-        return 6
-    if opts.model:
-        warn("--model is ignored by the opencode TUI backend (pick the model in opencode)")
-    session_dir(name)
-    cmd = f"exec {shlex.quote(obin)} --auto"
-    env = {k: v for k, v in os.environ.items()
-           if k.startswith(("OPENCODE_", "OPENAI_", "ANTHROPIC_", "GOOGLE_", "GEMINI_",
-                            "OPENROUTER_", "AWS_", "AZURE_", "XDG_"))
-           or k in ("HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE")}
-    if getattr(opts, "token", None):
-        env["ANTHROPIC_API_KEY"] = opts.token
-    _STATE["name"], _STATE["keep"] = name, opts.keep
-    write_meta(name, {"name": name, "cwd": cwd, "started_at": time.time(),
-                      "prompt": prompt[:200], "completion": opts.completion,
-                      "agent": "opencode", "account": None, "socket": SOCKET,
-                      "pid": os.getpid()})
-    log = str(SESSIONS_DIR / name / "raw.log")
-    poll = opts.poll_ms / 1000.0
-    before = set(_oc_session_ids(obin, cwd))
-    try:
-        new_agent_session(name, cwd, cmd, env)
-    except TmuxError as e:
-        print(f"tmuxa: failed to spawn session: {e}", file=sys.stderr)
-        return 6
-    try:
-        attach_pipe(name, log)
-        vlog(f"spawned opencode TUI '{name}' (cwd={cwd})")
-        # 1. wait for the input box
-        deadline, hits = time.time() + opts.ready_timeout, 0
-        while True:
-            if time.time() > deadline:
-                print("tmuxa: opencode TUI did not become ready in time", file=sys.stderr)
-                sys.stderr.write(capture(name) + "\n")
-                return 4
-            dead, code, _ = pane_status(name)
-            if dead:
-                print(f"tmuxa: opencode exited during startup (code={code})", file=sys.stderr)
-                sys.stderr.write(capture(name, history=True) + "\n")
-                return 5
-            hits = hits + 1 if _oc_frame_ready(capture(name)) else 0
-            if hits >= 2:
-                break
-            time.sleep(poll)
-        # 2. paste the prompt, submit
-        load_and_paste(name, prompt)
-        needle = (prompt.strip().splitlines() or [""])[-1][:30]
-        t = time.time()
-        while time.time() - t < 8 and needle and needle not in capture(name):
-            time.sleep(0.1)
-        time.sleep(0.3)
-        send_key(name, "Enter")
-        vlog("prompt submitted")
-        # 3. watch the session store until it ends in `idle`
-        deadline = time.time() + opts.timeout
-        sid, completion, detail, answer, resent = None, "timeout", None, "", False
-        t_sub = time.time()
-        while time.time() < deadline:
-            dead, code, _ = pane_status(name)
-            if dead:
-                completion, detail = "crash", f"opencode exited code={code}"
-                break
-            if sid is None:
-                new = [r for i, r in _oc_session_ids(obin, cwd).items() if i not in before]
-                if new:
-                    sid = max(new, key=lambda r: r.get("created", 0))["id"]
-                    vlog(f"opencode session {sid}")
-                elif not resent and time.time() - t_sub > 6:
-                    vlog("no session after submit; re-sending Enter")
-                    send_key(name, "Enter")
-                    resent = True
-            if sid:
-                done, ans, err = _oc_state(obin, cwd, sid)
-                if done:
-                    completion, detail, answer = ("crash", err, ans) if err else ("done", None, ans)
-                    vlog("completion=done (opencode session idle)")
-                    break
-            time.sleep(max(poll, 1.0))
-        full = capture(name, history=True)
-        try:
-            (SESSIONS_DIR / name / "transcript.txt").write_text("\n".join(clean_capture(full)))
-        except OSError:
-            pass
-        if not answer:
-            answer = collapse_blanks("\n".join(clean_capture(full))).strip()
-        emit_result(name, completion, detail, answer, opts)
-        return exit_code_for(completion)
-    finally:
-        if opts.keep:
-            print(f"[tmuxa] session kept: tmux -S {SOCKET} attach -t {name}", file=sys.stderr)
-        else:
-            kill_session(name)
-            _STATE["name"] = None
+def live_stream(opts):
+    """Where live output goes: with --json, stdout is reserved for the JSON."""
+    return sys.stderr if opts.json else sys.stdout
 
 
 def exit_code_for(completion: str) -> int:
@@ -1789,6 +1564,7 @@ def emit_result(name, completion, detail, answer, opts) -> None:
             "completion": completion,
             "needs_input": completion == "question",
             "exit_code": exit_code_for(completion),
+            "detail": detail,
             "session": name,
             "agent": meta.get("agent") or getattr(opts, "agent", "claude"),
             "account": meta.get("account"),
@@ -1845,10 +1621,6 @@ def cmd_run(opts) -> int:
     cwd = os.path.abspath(os.path.expanduser(opts.cwd)) if opts.cwd else os.getcwd()
     if getattr(opts, "agent", "claude") == "mini":
         return cmd_run_mini(opts, name, prompt, cwd, vlog)
-    if getattr(opts, "agent", "claude") == "opencode-run":
-        return cmd_run_opencode(opts, name, prompt, cwd, vlog)
-    if getattr(opts, "agent", "claude") == "opencode":
-        return cmd_run_opencode_tui(opts, name, prompt, cwd, vlog)
     # Force a known Claude Code session id (generated if not supplied) so its native
     # JSONL transcript lands at a DETERMINISTIC path the caller can read directly —
     # see claude_transcript_path(). build_claude_cmd passes it as `claude --session-id`.
@@ -1951,9 +1723,9 @@ def cmd_list(argv) -> int:
     for n in sorted(list_session_names()):
         meta = read_meta(n)
         if session_exists(n):
-            if meta.get("agent") in ("mini", "opencode-run"):
-                dead, _, _ = pane_status(n)
-                state = "working" if not dead else "dead"
+            if meta.get("agent") == "mini":
+                st = mini_status(n)
+                state = "dead" if not st["alive"] else "waiting" if st["state"] == "waiting" else "working"
             else:
                 st = agents_status.get(meta.get("session_id"))
                 if st == _AGENT_BUSY:
@@ -2048,6 +1820,90 @@ def cmd_logs(argv) -> int:
         lines = lines[-a.n:]
     print("\n".join(lines))
     return 0
+
+
+def cmd_status(argv) -> int:
+    p = argparse.ArgumentParser(prog="tmuxa status", description="Show what mini agents are doing right now.")
+    p.add_argument("name", nargs="?", help="session name (default: every live mini session)")
+    p.add_argument("--json", action="store_true")
+    a = p.parse_args(argv)
+    if a.name and read_meta(a.name).get("agent") != "mini":
+        print(f"tmuxa status: no such mini session: {a.name}", file=sys.stderr)
+        return 2
+    names = [a.name] if a.name else [n for n in sorted(list_session_names()) if read_meta(n).get("agent") == "mini"]
+    rows = [mini_status(n) for n in names]
+    if a.json:
+        print(json.dumps(rows[0] if a.name else rows, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print("(no live mini sessions)")
+    for r in rows:
+        doing = {"model": "waits for the model", "command": "runs a command", "waiting": "waits for input at its prompt",
+                 "ended": f"ended ({r.get('exit_status') or 'stopped'})", "killed": "was killed", "starting": "is starting",
+                 "unknown": "gives no status (this mini version cannot)"}[r["state"]]
+        print(f"{r['session']}: {doing}" + (f" for {r['state_seconds']:.0f} s" if r["alive"] and "state_seconds" in r else ""))
+        if "step" in r:
+            print(f"  step {r['step']}, {r['elapsed_seconds'] / 60:.1f} min, context {r['context_tokens'] / 1000:.0f}k tokens"
+                  + (f", {r['unread_messages']} unread message(s)" if r["unread_messages"] else ""))
+        for label, text in (("command", r.get("command")), ("last said", r.get("last_reply"))):
+            if text:
+                print(f"  {label}: " + " ".join(text.split())[:300])
+    return 0
+
+
+def cmd_send(argv) -> int:
+    p = argparse.ArgumentParser(prog="tmuxa send", description="Send a message to a running mini agent. It reads the "
+                                "message before its next model call; nothing is interrupted.")
+    p.add_argument("name")
+    p.add_argument("text", help="the message ('-' reads stdin)")
+    p.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="wait until the agent has read it (exit 3 when it has not)")
+    a = p.parse_args(argv)
+    text = (sys.stdin.read() if a.text == "-" else a.text).strip()
+    if not text:
+        print("tmuxa send: empty message", file=sys.stderr)
+        return 2
+    st = mini_status(a.name) if read_meta(a.name).get("agent") == "mini" else None
+    if st is None or not st["alive"] or st["state"] in ("ended", "unknown"):
+        why = "no such mini session" if st is None else "this mini version cannot receive messages" if st["alive"] and st["state"] == "unknown" \
+            else f"the agent is not running; continue it with: tmuxa resume {a.name} -p TEXT"
+        print(f"tmuxa send: {a.name}: {why}", file=sys.stderr)
+        return 2
+    inbox = control_dir(a.name) / "inbox"
+    path = inbox / f"{time.time_ns()}.txt"
+    path.with_suffix(".tmp").write_text(text + "\n")
+    path.with_suffix(".tmp").rename(path)            # complete, or not there at all
+    deadline = time.time() + a.wait
+    while path.exists() and time.time() < deadline and mini_status(a.name)["alive"]:
+        time.sleep(0.3)
+    if not path.exists():
+        print("read by the agent")
+        return 0
+    if not mini_status(a.name)["alive"]:
+        print(f"tmuxa send: {a.name}: the agent ended before it read the message", file=sys.stderr)
+        return 5
+    print("queued: the agent reads it before its next step")
+    return 3 if a.wait else 0
+
+
+def cmd_resume(argv) -> int:
+    """tmuxa resume NAME -p TEXT [run options]: continue a finished, stopped or timed-out mini conversation."""
+    if not argv or argv[0].startswith("-"):
+        print("usage: tmuxa resume NAME -p TEXT [--timeout S] [--json] [--quiet] [--keep]", file=sys.stderr)
+        return 2
+    name, opts = argv[0], parse_run_args([*argv[1:], "--agent", "mini", "--name", argv[0]])
+    meta = read_meta(name)
+    if meta.get("agent") != "mini" or not os.path.isfile(meta.get("mini_trajectory") or ""):
+        print(f"tmuxa resume: no saved mini conversation: {name}", file=sys.stderr)
+        return 2
+    if mini_status(name)["alive"]:
+        print(f"tmuxa resume: {name} is still running; use: tmuxa send {name} TEXT", file=sys.stderr)
+        return 2
+    prompt = read_prompt(opts)
+    if not prompt.strip():
+        print("tmuxa resume: empty prompt", file=sys.stderr)
+        return 2
+    kill_session(name)                               # the dead pane that --keep left, if any
+    return cmd_run_mini(opts, name, prompt, opts.cwd or meta["cwd"], make_vlog(opts.verbose), resume=True)
 
 
 def _gather_prompts(opts) -> list[str]:
@@ -2148,8 +2004,6 @@ def parse_run_args(argv):
             "Spawn and drive a sub-agent inside a tmux session.\n\n"
             "  --agent claude   drive the Claude Code TUI (default)\n"
             "  --agent mini     drive the mini-swe-agent CLI to completion\n"
-            "  --agent opencode drive the opencode TUI (`opencode --auto`, prompt pasted)\n"
-            "  --agent opencode-run  headless `opencode run` to completion (-m provider/model)\n"
             "  --token KEY      feed an API key to the sub-agent (claude: ANTHROPIC_AUTH_TOKEN,\n"
             "                   mini: ANTHROPIC_API_KEY); overrides a stale inherited key\n\n"
             "Inspect sub-agents (running or finished):\n"
@@ -2157,8 +2011,13 @@ def parse_run_args(argv):
             "  tmuxa logs <name>          dump a session's full pane (cleaned)\n"
             "    tmuxa logs <name> --full     ignore -n; show everything\n"
             "    tmuxa logs <name> -n N       only the last N lines\n"
-            "    tmuxa logs <name> --grep RE  only lines matching RE\n"),
-        epilog="verbs: tmuxa list | kill <name|--all> | attach <name> | logs <name>")
+            "    tmuxa logs <name> --grep RE  only lines matching RE\n\n"
+            "Follow and steer mini agents:\n"
+            "  tmuxa status [name] [--json]        what it does now: step, command, context size, last words\n"
+            "  tmuxa send <name> TEXT [--wait S]   give a running agent a message; it reads it before its next step\n"
+            "  tmuxa resume <name> -p TEXT         continue a finished, stopped or timed-out conversation\n"),
+        epilog="verbs: tmuxa list | kill <name|--all> | attach <name> | logs <name> | status [name] | send <name> TEXT | "
+               "resume <name> -p TEXT")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("-p", "--prompt", help="prompt to send to the agent ('-' reads stdin)")
     g.add_argument("--prompt-file", help="read the prompt from a file")
@@ -2201,15 +2060,14 @@ def parse_run_args(argv):
                    help="disable the claude-agents status signal; use only transcript/TUI detection")
     p.add_argument("--completion", choices=["hybrid", "idle", "sentinel"], default="hybrid",
                    help="done-detection strategy (default hybrid: sentinel + idle)")
-    p.add_argument("--agent", choices=["claude", "mini", "opencode", "opencode-run"], default="claude",
+    p.add_argument("--agent", choices=["claude", "mini"], default="claude",
                    help="which sub-agent to spawn: 'claude' (Claude Code TUI) or "
-                        "'mini' (mini-swe-agent CLI, driven headlessly to completion), or "
-                        "'opencode' (opencode run --auto; -m provider/model)")
+                        "'mini' (mini-swe-agent CLI, driven headlessly to completion)")
     p.add_argument("--on-question", choices=["return", "wait"], default="return",
                    help="what to do if the agent stops to ask a question")
     p.add_argument("--keep", action="store_true", help="don't kill the session at the end")
     p.add_argument("--quiet", "-q", action="store_true", help="suppress live streaming")
-    p.add_argument("--json", action="store_true", help="emit a JSON result envelope")
+    p.add_argument("--json", action="store_true", help="emit a JSON result envelope on stdout (live output goes to stderr)")
     p.add_argument("--full-transcript", action="store_true",
                    help="return the whole response, not just the final answer")
     p.add_argument("--verbose", "-v", action="store_true", help="log state to stderr")
@@ -2221,7 +2079,8 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
     verbs = {"list": cmd_list, "kill": cmd_kill, "attach": cmd_attach,
-             "logs": cmd_logs, "batch": cmd_batch}
+             "logs": cmd_logs, "batch": cmd_batch,
+             "status": cmd_status, "send": cmd_send, "resume": cmd_resume}
     if argv and argv[0] in verbs:
         return verbs[argv[0]](argv[1:])
     try:
